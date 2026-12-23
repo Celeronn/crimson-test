@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Crimson Deck",
+  "version": "0.1.0",
+  "identifier": "com.crimsondeck.player",
+  "build": { "frontendDist": "ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "title": "Crimson Deck", "width": 1100, "height": 720, "minWidth": 820, "minHeight": 560, "dragDropEnabled": false }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}
