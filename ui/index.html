@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Crimson Deck</title>
+<style>
+:root{--red:#e5001f;--ink:#0b0708}
+*{box-sizing:border-box;margin:0;padding:0}
+body{height:100vh;overflow:hidden;background:var(--ink);color:#fff;font:14px "Segoe UI",sans-serif;user-select:none}
+.bg,.bg i{position:fixed;pointer-events:none}
+.bg{inset:0;overflow:hidden}
+.bg i{display:block;transform:skew(-22deg);animation:drift 14s ease-in-out infinite alternate}
+.bg i:nth-child(1){left:-5%;top:-20%;width:38%;height:140%;background:var(--red)}
+.bg i:nth-child(2){left:52%;top:35%;width:14%;height:90%;background:#ff2a44;animation-duration:11s}
+.bg i:nth-child(3){left:70%;top:-20%;width:5%;height:80%;background:#fff;animation-duration:9s}
+.bg i:nth-child(4){right:-8%;top:55%;width:36%;height:60%;background:#8d0013;animation-duration:18s}
+.bg:after{content:"";position:absolute;inset:0;background:radial-gradient(#000 30%,transparent 32%) 0 0/9px 9px;opacity:.35}
+@keyframes drift{to{translate:90px -30px}}
+.glass{background:linear-gradient(135deg,rgba(255,255,255,.14),rgba(20,5,8,.45));backdrop-filter:blur(34px) saturate(170%);border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.2)}
+main{position:relative;height:100vh;padding:20px;display:grid;gap:16px;grid-template:auto 1fr auto/230px 1fr}
+header{grid-column:1/-1;display:flex;gap:16px;align-items:center}
+h1{font:italic 900 30px "Arial Black",Impact,sans-serif;background:#fff;color:var(--ink);padding:2px 22px;transform:skew(-12deg) rotate(-2deg);box-shadow:8px 6px 0 var(--red);white-space:nowrap}
+input[type=search]{flex:1;min-width:0;padding:11px 16px;color:#fff;outline:none;font:inherit}
+button{font:italic 800 13px "Arial Black",sans-serif;color:#fff;cursor:pointer;border:0;padding:11px 18px;background:var(--red);transform:skew(-12deg);transition:.15s}
+button:hover,button.on{background:#fff;color:var(--red)}
+nav,#list{overflow:auto;min-height:0;padding:10px}
+nav div,.row{padding:10px 14px;margin-bottom:4px;cursor:pointer;transition:.15s;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:none}
+nav div:hover,.row:hover{background:rgba(255,255,255,.14);translate:4px}
+nav div.on,.row.on{background:#fff;color:var(--ink);font-weight:700;transform:skew(-10deg);box-shadow:5px 4px 0 var(--red)}
+.row small{float:right;opacity:.6;margin-left:12px}
+.empty{padding:40px;text-align:center;opacity:.8}
+footer{grid-column:1/-1;padding:14px 20px;display:grid;gap:10px}
+.line{display:flex;align-items:center;gap:12px}
+#now{flex:1;min-width:0;font:italic 900 18px "Arial Black",sans-serif;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+input[type=range]{accent-color:var(--red);cursor:pointer}
+#seek{flex:1}
+::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:var(--red)}
+</style></head><body>
+<div class="bg"><i></i><i></i><i></i><i></i></div>
+<main>
+<header><h1>CRIMSON DECK</h1><input type="search" id="search" class="glass" placeholder="Search your songs"><button id="open">OPEN FOLDER</button></header>
+<nav class="glass" id="albums"></nav>
+<section class="glass" id="list"></section>
+<footer class="glass">
+<div class="line"><div id="now">Pick your music folder</div>
+<button id="shuffle">SHUFFLE</button><button id="prev">PREV</button><button id="play">PLAY</button><button id="next">NEXT</button>
+<input type="range" id="vol" min="0" max="1" step="0.01" value="0.7" title="Volume" style="width:100px"></div>
+<div class="line"><span id="cur">0:00</span><input type="range" id="seek" value="0" max="0" step="0.1"><span id="dur">0:00</span></div>
+</footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const invoke = window.__TAURI__?.core.invoke;
+const audio = new Audio();
+let tracks = [], shown = [], queue = [], album = null, current = null, url = null, ticket = 0;
+
+const el = (parent, tag, text, cls, click) => {
+  const n = document.createElement(tag);
+  n.textContent = text; n.className = cls || ''; n.onclick = click;
+  parent.append(n); return n;
+};
+const fmt = s => isFinite(s) ? `${s / 60 | 0}:${String(s % 60 | 0).padStart(2, '0')}` : '0:00';
+
+function render() {
+  const q = $('search').value.toLowerCase();
+  shown = tracks.filter(t => (album === null || t.album === album) && t.title.toLowerCase().includes(q));
+  $('albums').replaceChildren();
+  for (const a of [null, ...new Set(tracks.map(t => t.album))])
+    el($('albums'), 'div', a ?? 'All songs', a === album ? 'on' : '', () => { album = a; render(); });
+  $('list').replaceChildren();
+  if (!shown.length) el($('list'), 'div', tracks.length ? 'No matching songs' : 'No songs yet. Press OPEN FOLDER.', 'empty');
+  for (const t of shown) {
+    const row = el($('list'), 'div', t.title, 'row' + (t === current ? ' on' : ''), () => { queue = shown; play(t); });
+    el(row, 'small', t.album);
+  }
+}
+
+async function play(t) {
+  const mine = ++ticket;
+  current = t; $('now').textContent = t.title; render();
+  try {
+    const bytes = await invoke('read_track', { path: t.path });
+    if (mine !== ticket) return;   // a newer song was clicked
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(new Blob([bytes], { type: 'audio/mpeg' }));
+    audio.src = url;
+    await audio.play();
+  } catch (e) { if (mine === ticket) $('now').textContent = 'Could not play: ' + t.title; }
+}
+
+function step(d) {
+  if (!queue.length) return;
+  let i = queue.indexOf(current);
+  if ($('shuffle').classList.contains('on') && queue.length > 1) {
+    let r; do r = Math.random() * queue.length | 0; while (r === i);
+    i = r;
+  } else i = (i + d + queue.length) % queue.length;
+  play(queue[i]);
+}
+
+async function load(folder) {
+  tracks = await invoke('scan', { folder });
+  album = null; queue = tracks;
+  if (!current) $('now').textContent = `${tracks.length} songs ready`;
+  render();
+}
+
+$('open').onclick = async () => {
+  const folder = await invoke('pick_folder');
+  if (!folder) return;
+  try { localStorage.setItem('folder', folder); } catch {}
+  load(folder);
+};
+$('play').onclick = () => {
+  if (!current) { if (shown.length) { queue = shown; play(shown[0]); } return; }
+  audio.paused ? audio.play() : audio.pause();
+};
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('shuffle').onclick = () => $('shuffle').classList.toggle('on');
+$('search').oninput = render;
+$('vol').oninput = () => audio.volume = +$('vol').value;
+$('seek').oninput = () => audio.currentTime = +$('seek').value;
+audio.volume = 0.7;
+audio.onplay = () => $('play').textContent = 'PAUSE';
+audio.onpause = () => $('play').textContent = 'PLAY';
+audio.onloadedmetadata = () => { $('seek').max = audio.duration; $('dur').textContent = fmt(audio.duration); };
+audio.ontimeupdate = () => { $('seek').value = audio.currentTime; $('cur').textContent = fmt(audio.currentTime); };
+audio.onended = () => step(1);
+render();
+let saved; try { saved = localStorage.getItem('folder'); } catch {}
+if (saved && invoke) load(saved);
+</script>
+</body></html>
