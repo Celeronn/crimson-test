@@ -1,16 +1,23 @@
 [package]
 name = "crimson-deck"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+build = false
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+[[bin]]
+name = "crimson-deck"
+path = "main.rs"
 
 [dependencies]
-tauri = { version = "2", features = ["custom-protocol"] }
-serde = { version = "1", features = ["derive"] }
+dioxus = { version = "0.7", features = ["desktop"] }
+tokio = { version = "1", features = ["time"] }
+rodio = "=0.20.1"
+mp3-duration = "0.1"
 rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+base64 = "0.22"
+serde_json = "1"
+dirs = "6"
 
 [profile.release]
 strip = true
-lto = true
