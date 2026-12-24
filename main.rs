@@ -8,7 +8,11 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use youtube::{PlayerServer, Playlist, Video};
+
+mod youtube;
 
 #[derive(Clone)]
 struct Track {
@@ -264,6 +268,164 @@ fn pick_picture(mut player: Signal<Player>, song: String) {
     });
 }
 
+static SERVER: OnceLock<Option<PlayerServer>> = OnceLock::new();
+
+fn server() -> Option<&'static PlayerServer> {
+    SERVER.get_or_init(PlayerServer::start).as_ref()
+}
+
+// Everything the YouTube tab remembers while the app is open
+#[derive(Default)]
+struct Tube {
+    open: bool,
+    signed_in: bool,
+    busy: bool,
+    message: String,
+    playlists: Vec<Playlist>,
+    selected: Option<String>,
+    videos: Vec<Video>,
+    current: Option<usize>,
+}
+
+// Runs slow internet work away from the screen
+async fn background<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+fn load_playlists(mut tube: Signal<Tube>) {
+    {
+        let mut t = tube.write();
+        t.busy = true;
+        t.message = "Loading your playlists...".into();
+    }
+    spawn(async move {
+        let result = background(youtube::playlists).await;
+        let mut t = tube.write();
+        t.busy = false;
+        t.signed_in = youtube::signed_in();
+        match result {
+            Ok(playlists) => {
+                t.playlists = playlists;
+                t.message = "Pick a playlist".into();
+            }
+            Err(message) => t.message = message,
+        }
+    });
+}
+
+fn load_videos(mut tube: Signal<Tube>, playlist: String) {
+    {
+        let mut t = tube.write();
+        t.selected = Some(playlist.clone());
+        t.videos.clear();
+        t.current = None;
+        t.message = "Loading...".into();
+    }
+    spawn(async move {
+        let id = playlist.clone();
+        let result = background(move || youtube::videos(&id)).await;
+        let mut t = tube.write();
+        // Ignore the answer if another playlist was picked meanwhile
+        if t.selected.as_ref() != Some(&playlist) {
+            return;
+        }
+        t.signed_in = youtube::signed_in();
+        match result {
+            Ok(videos) => {
+                t.message = format!("{} videos", videos.len());
+                t.videos = videos;
+            }
+            Err(message) => t.message = message,
+        }
+    });
+}
+
+fn connect(mut tube: Signal<Tube>) {
+    if tube.peek().busy {
+        return;
+    }
+    spawn(async move {
+        if !youtube::has_client() {
+            let dialog = rfd::AsyncFileDialog::new()
+                .set_title("Pick your Google client file")
+                .add_filter("Google client file", &["json"]);
+            let Some(file) = dialog.pick_file().await else {
+                return;
+            };
+            if let Err(message) = youtube::save_client(file.path()) {
+                tube.write().message = message;
+                return;
+            }
+        }
+        {
+            let mut t = tube.write();
+            t.busy = true;
+            t.message = "Finish signing in in your browser...".into();
+        }
+        match background(youtube::sign_in).await {
+            Ok(()) => load_playlists(tube),
+            Err(message) => {
+                // Ask for the file again next time, in case it was the wrong one
+                youtube::forget_client();
+                let mut t = tube.write();
+                t.busy = false;
+                t.message = message;
+            }
+        }
+    });
+}
+
+fn sign_out(mut tube: Signal<Tube>) {
+    spawn(async move {
+        let _ = background(|| {
+            youtube::sign_out();
+            Ok(())
+        })
+        .await;
+        tube.set(Tube {
+            open: true,
+            message: "Signed out".into(),
+            ..Tube::default()
+        });
+    });
+}
+
+fn toggle_youtube(mut tube: Signal<Tube>) {
+    let open = !tube.peek().open;
+    let load = {
+        let mut t = tube.write();
+        t.open = open;
+        t.current = None; // a video never plays while hidden
+        open && t.signed_in && !t.busy && t.playlists.is_empty()
+    };
+    if load {
+        load_playlists(tube);
+    }
+}
+
+// Only one thing plays at a time, so the MP3 pauses first
+fn watch(mut player: Signal<Player>, mut tube: Signal<Tube>, index: usize) {
+    if player.peek().playing {
+        player.write().toggle();
+    }
+    tube.write().current = Some(index);
+}
+
+fn video_step(player: Signal<Player>, tube: Signal<Tube>, direction: isize) {
+    let (length, current) = {
+        let t = tube.peek();
+        (t.videos.len() as isize, t.current)
+    };
+    if length > 0 {
+        let next = current.map_or(0, |i| (i as isize + direction).rem_euclid(length) as usize);
+        watch(player, tube, next);
+    }
+}
+
 const CSS: &str = r#"
 :root{--red:#e5001f;--ink:#0b0708}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -328,10 +490,34 @@ footer>:not(#disc){position:relative}
 #bars b:nth-child(3n){animation-duration:.33s!important}#bars b:nth-child(3n+1){animation-duration:.71s!important}
 @keyframes bounce{to{scale:1 1}}
 .app{outline:none}
+input[type=search]{min-width:0}
+.app.yt main{grid-template-columns:clamp(380px,42vw,480px) minmax(0,1fr)}
+.app.yt footer{transform:none;justify-content:flex-start;overflow-y:auto;gap:10px}
+.app.yt footer>*{flex:none}
+.app.yt #albums{flex-wrap:wrap;max-height:96px;overflow-y:auto}
+.app.yt #albums div{font-size:17px}
+#screen{width:100%;aspect-ratio:16/9;min-height:200px;flex:none;border:0;background:#000}
+.pic.wide{width:64px}
+.app.yt .row{display:grid;grid-template-columns:34px 64px minmax(0,1fr);column-gap:12px;padding-block:8px}
+.app.yt .row:before,.app.yt .row .pic{grid-row:1/3}
+.app.yt .row:before{font-size:22px;width:auto}
+.app.yt .row span{font-size:17px}
+.app.yt .row small{margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header button{white-space:nowrap}
+#tab{background:#fff;color:var(--red)}
+#tab:hover{background:var(--red);color:#fff}
+.note{text-align:center;opacity:.85}
+.empty p{margin:14px 0}
+footer a{color:#fff;opacity:.7;text-align:center;font-size:12px}
 "#;
 
 fn app() -> Element {
     let mut player = use_signal(Player::new);
+    let mut tube = use_signal(|| Tube {
+        signed_in: youtube::signed_in(),
+        message: "Pick a playlist".into(),
+        ..Tube::default()
+    });
 
     // Updates the time bar and moves to the next song
     use_future(move || async move {
@@ -339,6 +525,19 @@ fn app() -> Element {
             tokio::time::sleep(Duration::from_millis(250)).await;
             if player.peek().playing {
                 player.write().tick();
+            }
+            // YouTube must stay on screen while it plays
+            if tube.peek().current.is_some() && dioxus::desktop::window().is_minimized() {
+                tube.write().current = None;
+            }
+            // Go to the next video when one ends
+            if let Some(id) = SERVER.get().and_then(|s| s.as_ref()).and_then(|s| s.take_ended()) {
+                let mut t = tube.write();
+                if let Some(i) = t.current {
+                    if t.videos.get(i).is_some_and(|v| v.id == id) {
+                        t.current = (i + 1 < t.videos.len()).then_some(i + 1);
+                    }
+                }
             }
         }
     });
@@ -366,6 +565,38 @@ fn app() -> Element {
     };
     drop(p);
 
+    let t = tube.read();
+    let on_youtube = t.open;
+    let signed_in = t.signed_in;
+    let tube_message = t.message.clone();
+    let playlists = t.playlists.clone();
+    let selected_playlist = t.selected.clone();
+    let watching_index = t.current;
+    let watching = t.current.and_then(|i| t.videos.get(i).cloned());
+    let wanted = search.to_lowercase();
+    let video_rows: Vec<(usize, Video)> = t
+        .videos
+        .iter()
+        .cloned()
+        .enumerate()
+        .filter(|(_, v)| {
+            v.title.to_lowercase().contains(&wanted) || v.channel.to_lowercase().contains(&wanted)
+        })
+        .collect();
+    drop(t);
+
+    let screen_url = watching
+        .as_ref()
+        .and_then(|v| server().map(|s| s.url(&v.id)))
+        .unwrap_or_default();
+    let mut class = String::from("app");
+    if playing {
+        class.push_str(" playing");
+    }
+    if on_youtube {
+        class.push_str(" yt");
+    }
+
     let cover_style = cover
         .as_ref()
         .map(|data| format!("background-image:url({data})"))
@@ -376,20 +607,23 @@ fn app() -> Element {
     rsx! {
         style { {CSS} }
         div {
-            class: if playing { "app playing" } else { "app" },
+            class: "{class}",
             tabindex: "0",
             onmounted: move |e| async move {
                 let _ = e.set_focus(true).await;
             },
             onkeydown: move |e: KeyboardEvent| {
                 let key = e.key();
-                if key == Key::ArrowDown {
+                let video_tab = tube.peek().open;
+                if key == Key::ArrowDown || key == Key::ArrowUp {
                     e.prevent_default();
-                    player.write().step(1);
-                } else if key == Key::ArrowUp {
-                    e.prevent_default();
-                    player.write().step(-1);
-                } else if key == Key::Character(" ".to_string()) {
+                    let direction = if key == Key::ArrowDown { 1 } else { -1 };
+                    if video_tab {
+                        video_step(player, tube, direction);
+                    } else {
+                        player.write().step(direction);
+                    }
+                } else if key == Key::Character(" ".to_string()) && !video_tab {
                     e.prevent_default();
                     player.write().toggle();
                 }
@@ -402,143 +636,205 @@ fn app() -> Element {
                         r#type: "search",
                         id: "search",
                         class: "glass",
-                        placeholder: "Search your songs",
+                        placeholder: "Search",
                         value: "{search}",
                         onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
                         oninput: move |e: FormEvent| player.write().search = e.value(),
                     }
                     button { id: "open", onclick: move |_| pick_folder(player), "OPEN FOLDER" }
+                    button { id: "tab", onclick: move |_| toggle_youtube(tube),
+                        if on_youtube { "MY MP3S" } else { "YOUTUBE" }
+                    }
                 }
                 nav { id: "albums",
-                    div {
-                        class: if selected.is_none() { "on" } else { "" },
-                        onclick: move |_| player.write().album = None,
-                        "All songs"
-                    }
-                    for name in albums {
+                    if on_youtube {
+                        for playlist in playlists {
+                            div {
+                                key: "{playlist.id}",
+                                class: if selected_playlist.as_ref() == Some(&playlist.id) { "on" } else { "" },
+                                onclick: {
+                                    let id = playlist.id.clone();
+                                    move |_| load_videos(tube, id.clone())
+                                },
+                                "{playlist.title}"
+                            }
+                        }
+                        if signed_in {
+                            div { onclick: move |_| sign_out(tube), "Sign out" }
+                        }
+                    } else {
                         div {
-                            key: "{name}",
-                            class: if selected.as_ref() == Some(&name) { "on" } else { "" },
-                            onclick: {
-                                let name = name.clone();
-                                move |_| player.write().album = Some(name.clone())
-                            },
-                            "{name}"
+                            class: if selected.is_none() { "on" } else { "" },
+                            onclick: move |_| player.write().album = None,
+                            "All songs"
+                        }
+                        for name in albums {
+                            div {
+                                key: "{name}",
+                                class: if selected.as_ref() == Some(&name) { "on" } else { "" },
+                                onclick: {
+                                    let name = name.clone();
+                                    move |_| player.write().album = Some(name.clone())
+                                },
+                                "{name}"
+                            }
                         }
                     }
                 }
                 footer { class: "glass",
-                    div { id: "disc" }
-                    div {
-                        id: "cover",
-                        style: "{cover_style}",
-                        title: "Click to choose a picture. Right-click to remove it.",
-                        onclick: move |_| {
-                            if let Some(song) = cover_song.clone() {
-                                pick_picture(player, song);
+                    if on_youtube {
+                        if let Some(video) = watching {
+                            iframe {
+                                id: "screen",
+                                src: "{screen_url}",
+                                "allow": "autoplay; encrypted-media",
                             }
-                        },
-                        oncontextmenu: move |e: MouseEvent| {
-                            e.prevent_default();
-                            if let Some(song) = remove_song.clone() {
-                                player.write().set_cover(song, None);
+                            div { id: "now", "{video.title}" }
+                            div { class: "note", "{video.channel}" }
+                            div { class: "line",
+                                button { onclick: move |_| video_step(player, tube, -1), "PREV" }
+                                button { onclick: move |_| tube.write().current = None, "STOP" }
+                                button { onclick: move |_| video_step(player, tube, 1), "NEXT" }
                             }
-                        },
-                        if cover.is_none() { "+" }
-                    }
-                    div { id: "now", "{message}" }
-                    div { id: "bars",
-                        for n in 0..12 {
-                            b { key: "{n}" }
+                        } else {
+                            div { class: "note", "Pick a video. It stays on screen while it plays." }
                         }
-                    }
-                    div { class: "line",
-                        span { {clock(position)} }
-                        input {
-                            r#type: "range",
-                            id: "seek",
-                            min: "0",
-                            max: "{duration}",
-                            step: "0.1",
-                            value: "{position}",
-                            onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
-                            oninput: move |e: FormEvent| {
-                                if let Ok(seconds) = e.value().parse::<f64>() {
-                                    player.write().seek(seconds);
-                                }
-                            },
-                        }
-                        span { {clock(duration)} }
-                    }
-                    div { class: "line",
-                        button { onclick: move |_| player.write().step(-1), "PREV" }
-                        button { id: "play", onclick: move |_| player.write().toggle(),
-                            if playing { "PAUSE" } else { "PLAY" }
-                        }
-                        button { onclick: move |_| player.write().step(1), "NEXT" }
-                    }
-                    div { class: "line",
-                        button {
-                            class: if shuffle { "on" } else { "" },
+                        a { href: "https://www.youtube.com/t/terms", "YouTube Terms of Service" }
+                    } else {
+                        div { id: "disc" }
+                        div {
+                            id: "cover",
+                            style: "{cover_style}",
+                            title: "Click to choose a picture. Right-click to remove it.",
                             onclick: move |_| {
-                                let on = player.peek().shuffle;
-                                player.write().shuffle = !on;
-                            },
-                            "SHUFFLE"
-                        }
-                        input {
-                            r#type: "range",
-                            id: "vol",
-                            min: "0",
-                            max: "1",
-                            step: "0.01",
-                            value: "{volume}",
-                            title: "Volume",
-                            onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
-                            oninput: move |e: FormEvent| {
-                                if let Ok(v) = e.value().parse::<f32>() {
-                                    player.write().set_volume(v);
+                                if let Some(song) = cover_song.clone() {
+                                    pick_picture(player, song);
                                 }
                             },
+                            oncontextmenu: move |e: MouseEvent| {
+                                e.prevent_default();
+                                if let Some(song) = remove_song.clone() {
+                                    player.write().set_cover(song, None);
+                                }
+                            },
+                            if cover.is_none() { "+" }
+                        }
+                        div { id: "now", "{message}" }
+                        div { id: "bars",
+                            for n in 0..12 {
+                                b { key: "{n}" }
+                            }
+                        }
+                        div { class: "line",
+                            span { {clock(position)} }
+                            input {
+                                r#type: "range",
+                                id: "seek",
+                                min: "0",
+                                max: "{duration}",
+                                step: "0.1",
+                                value: "{position}",
+                                onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
+                                oninput: move |e: FormEvent| {
+                                    if let Ok(seconds) = e.value().parse::<f64>() {
+                                        player.write().seek(seconds);
+                                    }
+                                },
+                            }
+                            span { {clock(duration)} }
+                        }
+                        div { class: "line",
+                            button { onclick: move |_| player.write().step(-1), "PREV" }
+                            button { id: "play", onclick: move |_| player.write().toggle(),
+                                if playing { "PAUSE" } else { "PLAY" }
+                            }
+                            button { onclick: move |_| player.write().step(1), "NEXT" }
+                        }
+                        div { class: "line",
+                            button {
+                                class: if shuffle { "on" } else { "" },
+                                onclick: move |_| {
+                                    let on = player.peek().shuffle;
+                                    player.write().shuffle = !on;
+                                },
+                                "SHUFFLE"
+                            }
+                            input {
+                                r#type: "range",
+                                id: "vol",
+                                min: "0",
+                                max: "1",
+                                step: "0.01",
+                                value: "{volume}",
+                                title: "Volume",
+                                onkeydown: move |e: KeyboardEvent| e.stop_propagation(),
+                                oninput: move |e: FormEvent| {
+                                    if let Ok(v) = e.value().parse::<f32>() {
+                                        player.write().set_volume(v);
+                                    }
+                                },
+                            }
                         }
                     }
                 }
                 section { id: "list",
-                    if rows.is_empty() {
-                        div { class: "empty", "{empty}" }
-                    }
-                    for (index, track, art) in rows {
-                        div {
-                            key: "{track.path}",
-                            class: if current == Some(index) { "row on" } else { "row" },
-                            onclick: move |_| {
-                                let mut p = player.write();
-                                p.queue = p.shown();
-                                p.play(index);
-                            },
-                            i {
-                                class: "pic",
-                                title: "Click to choose a picture. Right-click to remove it.",
-                                style: art.as_ref().map(|d| format!("background-image:url({d})")).unwrap_or_default(),
-                                onclick: {
-                                    let song = track.path.clone();
-                                    move |e: MouseEvent| {
-                                        e.stop_propagation();
-                                        pick_picture(player, song.clone());
-                                    }
-                                },
-                                oncontextmenu: {
-                                    let song = track.path.clone();
-                                    move |e: MouseEvent| {
-                                        e.prevent_default();
-                                        e.stop_propagation();
-                                        player.write().set_cover(song.clone(), None);
-                                    }
-                                },
-                                if art.is_none() { "+" }
+                    if on_youtube {
+                        if !signed_in {
+                            div { class: "empty",
+                                p { "Connect your Google account to see your YouTube playlists." }
+                                button { onclick: move |_| connect(tube), "CONNECT" }
+                                p { "{tube_message}" }
                             }
-                            span { "{track.title}" }
-                            small { "{track.album}" }
+                        } else if video_rows.is_empty() {
+                            div { class: "empty", "{tube_message}" }
+                        }
+                        for (index, video) in video_rows {
+                            div {
+                                key: "{index}-{video.id}",
+                                class: if watching_index == Some(index) { "row on" } else { "row" },
+                                onclick: move |_| watch(player, tube, index),
+                                i { class: "pic wide", style: "background-image:url({video.thumb})" }
+                                span { "{video.title}" }
+                                small { "{video.channel}" }
+                            }
+                        }
+                    } else {
+                        if rows.is_empty() {
+                            div { class: "empty", "{empty}" }
+                        }
+                        for (index, track, art) in rows {
+                            div {
+                                key: "{track.path}",
+                                class: if current == Some(index) { "row on" } else { "row" },
+                                onclick: move |_| {
+                                    let mut p = player.write();
+                                    p.queue = p.shown();
+                                    p.play(index);
+                                },
+                                i {
+                                    class: "pic",
+                                    title: "Click to choose a picture. Right-click to remove it.",
+                                    style: art.as_ref().map(|d| format!("background-image:url({d})")).unwrap_or_default(),
+                                    onclick: {
+                                        let song = track.path.clone();
+                                        move |e: MouseEvent| {
+                                            e.stop_propagation();
+                                            pick_picture(player, song.clone());
+                                        }
+                                    },
+                                    oncontextmenu: {
+                                        let song = track.path.clone();
+                                        move |e: MouseEvent| {
+                                            e.prevent_default();
+                                            e.stop_propagation();
+                                            player.write().set_cover(song.clone(), None);
+                                        }
+                                    },
+                                    if art.is_none() { "+" }
+                                }
+                                span { "{track.title}" }
+                                small { "{track.album}" }
+                            }
                         }
                     }
                 }
